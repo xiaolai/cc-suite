@@ -532,45 +532,133 @@ test("a fast background review reaches terminal state without being clobbered", 
   }
 });
 
-test("qwen preflight reports a local fake 0.21.0 binary as ready", () => {
+function runPreflight({
+  platform = "Linux",
+  provider = "",
+  available = ["docker"],
+  daemonReady = true,
+  version = "0.21.0",
+} = {}) {
   const fixture = setup();
   try {
+    const tools = [
+      "bash", "env", "tr", "head", "sed",
+      "mktemp", "sleep", "cat", "rm",
+    ];
+
+    for (const tool of tools) {
+      const found = spawnSync("/bin/bash", [
+        "-c", 'command -v "$1"', "_", tool,
+      ], { encoding: "utf8" });
+      assert.equal(found.status, 0, `missing test dependency: ${tool}`);
+      const source = found.stdout.trim();
+      assert.ok(path.isAbsolute(source));
+      fs.symlinkSync(source, path.join(fixture.bin, tool));
+    }
+
+    fs.symlinkSync(process.execPath, path.join(fixture.bin, "node"));
+
+    fs.writeFileSync(
+      path.join(fixture.bin, "uname"),
+      `#!/bin/bash\nprintf '%s\\n' '${platform}'\n`,
+      { mode: 0o755 },
+    );
+
+    for (const name of available) {
+      assert.ok(["docker", "podman", "sandbox-exec"].includes(name));
+      fs.writeFileSync(
+        path.join(fixture.bin, name),
+        `#!/bin/bash\n[[ "$1" == info ]] || exit 2\nexit ${daemonReady ? 0 : 1}\n`,
+        { mode: 0o755 },
+      );
+    }
+
     const result = spawnSync("/bin/bash", [PREFLIGHT], {
       cwd: fixture.dir,
       encoding: "utf8",
+      timeout: 15000,
       env: {
-        ...process.env,
-        PATH: `${fixture.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        PATH: fixture.bin,
+        HOME: fixture.dir,
+        TMPDIR: fixture.dir,
+        QWEN_SANDBOX: provider,
+        FAKE_QWEN_VERSION: version,
       },
     });
-    const output = JSON.parse(result.stdout.trim());
-    assert.equal(result.status, 0);
-    assert.equal(output.status, "ok");
-    assert.equal(output.qwen_version, "0.21.0");
-    assert.equal(output.sandbox_provider, "sandbox-exec");
-    assert.equal(output.capabilities.tool_boundary, true);
-    assert.equal(output.capabilities.exact_target_policy, true);
+
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout.trim());
   } finally {
     cleanupDir(fixture.dir);
   }
+}
+
+test("qwen preflight reports a local fake 0.21.0 binary as ready", () => {
+  const output = runPreflight();
+  assert.equal(output.status, "ok");
+  assert.equal(output.qwen_version, "0.21.0");
+  assert.equal(output.sandbox_provider, "docker");
+  assert.equal(output.capabilities.tool_boundary, true);
+  assert.equal(output.capabilities.exact_target_policy, true);
 });
 
 test("qwen preflight rejects an unsupported semantic version", () => {
-  const fixture = setup();
-  try {
-    const result = spawnSync("/bin/bash", [PREFLIGHT], {
-      cwd: fixture.dir,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: `${fixture.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
-        FAKE_QWEN_VERSION: "0.20.9",
-      },
-    });
-    const output = JSON.parse(result.stdout.trim());
-    assert.equal(output.status, "error");
-    assert.equal(output.error_code, "qwen_version_unsupported");
-  } finally {
-    cleanupDir(fixture.dir);
-  }
+  const output = runPreflight({ version: "0.20.9" });
+  assert.equal(output.status, "error");
+  assert.equal(output.error_code, "qwen_version_unsupported");
+});
+
+test("qwen preflight selects Podman on Linux without Docker", () => {
+  const output = runPreflight({ available: ["podman"] });
+  assert.equal(output.status, "ok");
+  assert.equal(output.sandbox_provider, "podman");
+});
+
+test("qwen preflight selects sandbox-exec on macOS", () => {
+  const output = runPreflight({
+    platform: "Darwin",
+    available: ["sandbox-exec"],
+  });
+  assert.equal(output.status, "ok");
+  assert.equal(output.sandbox_provider, "sandbox-exec");
+});
+
+test("qwen preflight rejects an unavailable sandbox provider", () => {
+  const output = runPreflight({ available: [] });
+  assert.equal(output.status, "error");
+  assert.equal(output.error_code, "qwen_sandbox_unavailable");
+});
+
+test("qwen preflight rejects an unresponsive Docker daemon", () => {
+  const output = runPreflight({ daemonReady: false });
+  assert.equal(output.status, "error");
+  assert.equal(output.error_code, "qwen_sandbox_unavailable");
+});
+
+test("qwen preflight rejects an unresponsive Podman daemon", () => {
+  const output = runPreflight({
+    available: ["podman"],
+    daemonReady: false,
+  });
+  assert.equal(output.status, "error");
+  assert.equal(output.error_code, "qwen_sandbox_unavailable");
+});
+
+test("qwen preflight respects an explicitly configured provider", () => {
+  const output = runPreflight({
+    provider: "podman",
+    available: ["docker", "podman"],
+  });
+  assert.equal(output.status, "ok");
+  assert.equal(output.sandbox_provider, "podman");
+});
+
+test("qwen preflight rejects a missing explicitly configured provider", () => {
+  const output = runPreflight({
+    provider: "podman",
+    available: ["docker"],
+  });
+  assert.equal(output.status, "error");
+  assert.equal(output.error_code, "qwen_sandbox_unavailable");
 });
